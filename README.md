@@ -4,8 +4,8 @@
 
 Code, data and results for two undergraduate theses (Universitat Politècnica de València, EPS Alcoi, 2025–26). Both received the award for the best final project of the Computer Engineering + Business Administration degree.
 
-- **Computer Engineering thesis:** *Fairness-Aware Routing: A Reductions-Based Algorithmic Framework for the Team Orienteering Problem*
-- **Business Administration thesis:** *Equity and Efficiency in Logistics Operations: A Quantitative Trade-off Analysis of the Team Orienteering Problem*
+- **Computer Engineering thesis:** *Fairness-Aware Routing: A Reductions-Based Algorithmic Framework for the Team Orienteering Problem* ([PDF](docs/thesis_computer_engineering.pdf))
+- **Business Administration thesis:** *Equity and Efficiency in Logistics Operations: A Quantitative Trade-off Analysis of the Team Orienteering Problem* ([PDF](docs/thesis_business_administration.pdf))
 
 Author: **Marcos del Amo Fernández** · Supervisor: **Ángel A. Juan** (UPV)
 
@@ -16,6 +16,11 @@ Author: **Marcos del Amo Fernández** · Supervisor: **Ángel A. Juan** (UPV)
 In the Team Orienteering Problem, a fleet of $M$ vehicles with a time budget $T_{\max}$ cannot visit every customer. It must choose **whom to serve** in order to maximise the total collected reward.
 
 The formulation has no notion of *who* each customer is. Maximising reward favours customers that are cheap to reach, so when accessibility correlates with a group attribute (centre vs. periphery, income), the periphery is systematically left without service. Nobody programs this exclusion. It is a by-product of the objective.
+
+<p align="center">
+  <img src="figures/diagrams/disparate_impact.png" width="70%" alt="Both routes visit only urban customers; rural customers are skipped">
+</p>
+<p align="center"><sub>Both routes serve only the urban customers close to the depot. Rural customers cost too much of the time budget and are skipped, so the urban group gets a service rate near 0.85 and the rural group near 0.</sub></p>
 
 ## The approach
 
@@ -31,7 +36,17 @@ The formulation has no notion of *who* each customer is. Maximising reward favou
 
    The routing algorithm is never modified. Only its incentives change. Cost: $O\big((|A_\alpha| + T)\, n^2 \log n\big)$.
 
+   <p align="center">
+     <img src="figures/diagrams/regulator_oracle_loop.png" width="55%" alt="Regulator–Oracle loop">
+   </p>
+
 3. **Audit beyond the coarse groups.** A four-way intersectional audit (zone × income) tests for *fairness gerrymandering* (Kearns et al., 2018).
+
+The full experimental pipeline, from benchmark instance to the four families of results:
+
+<p align="center">
+  <img src="figures/diagrams/pipeline.png" width="80%" alt="End-to-end experimental pipeline">
+</p>
 
 ## Key results
 
@@ -44,7 +59,7 @@ On all 387 instances of the Chao–Golden–Wasil benchmark, with synthetic demo
 | Median reward cost of correcting | **0.00 %** (mean 4.31 %) |
 | Regulated plans that are both fairer *and* more profitable | **18** |
 | Structurally infeasible instances (periphery unreachable within $T_{\max}$) | **25.8 %** |
-| Route-budget extension needed to make those feasible | **+5 % to +35 %** of $T_{\max}$ |
+| Route-budget extension needed to make those feasible | **+5 % to +35 %** of $T_{\max}$ on the instances analysed in the Computer Engineering thesis; **+10 % to +75 %** across the scenarios of the Business Administration thesis |
 | Subgroup parity: unregulated → 2-group regulator → 4-group regulator | **6.2 % → 7.9 % → 29.7 %** |
 | Marginal price of fairness (Business Administration thesis, mean scenario) | **€0.26** per percentage point of gap closed, per shift |
 
@@ -56,6 +71,12 @@ The last three rows lead to the main conclusions: coarse parity does not imply i
 </p>
 <p align="center">
   <img src="figures/instance_map.png" width="60%" alt="Routing plan before and after regulation">
+</p>
+
+For a manager, the results reduce to one decision procedure. A gap that the current fleet can close is a management problem, solved cheaply by the incentive loop. A gap that it cannot close is a capacity problem that needs investment:
+
+<p align="center">
+  <img src="figures/diagrams/diagnostic_procedure.png" width="60%" alt="Diagnostic procedure: management problem vs. capacity problem">
 </p>
 
 ## Repository structure
@@ -89,7 +110,8 @@ fair_top/
 │   ├── alpha_linesearch/           # text outputs with the per-instance α line search (thesis setting)
 │   ├── fixed_alpha/                # the same experiments with fixed α = 0.7
 │   └── alpha_line_search_results.txt
-└── figures/                        # figures (pareto_by_instance/ holds per-instance frontiers)
+├── figures/                        # result figures; pareto_by_instance/ and diagrams/ (taken from the theses)
+└── docs/                           # the two theses (PDF)
 ```
 
 ## Getting started
