@@ -1,61 +1,59 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Created on Tue Feb 24 01:04:41 2026
+routing_objects.py — Data classes used by the PJS heuristic (pjs_core.py).
 
-@author: marcosdelamo
+Attribute names follow the reference PJS implementation of Juan et al.
+Note that `demand` stores the customer's REWARD p_i (the TOP has no
+capacity constraint); for routes and solutions it is the collected reward.
 """
-
-
-
-
 
 
 class Node:
     def __init__(self, ID, x, y, demand):
-        self.ID = ID #node id, depot id = 0
-        self.x = x #euclidean x coordinate 
-        self.y = y #euclidean y coordinate 
-        self.demand = demand # demand (0 for depot and positive for others)
-        self.inRoute = None #route to which node belongs 
-        self.isInterior = False #interior node is not connected to depot 
-        self.dnEdge = None #edge from depot to this node 
-        self.ndEdge = None #edge from this node to depot 
-        self.isLinkedToStart = False #whether linked to start or finish depot 
-        self.isLinkedToFinish = False
-        
+        self.ID = ID                    # node id (start depot = 0)
+        self.x = x                      # Euclidean x coordinate
+        self.y = y                      # Euclidean y coordinate
+        self.demand = demand            # reward p_i (0 for the depots)
+        self.inRoute = None             # route the node currently belongs to
+        self.isInterior = False         # True if not adjacent to a depot
+        self.dnEdge = None              # edge start depot -> node
+        self.ndEdge = None              # edge node -> finish depot
+        self.isLinkedToStart = False    # node is adjacent to the start depot
+        self.isLinkedToFinish = False   # node is adjacent to the finish depot
+
+
 class Edge:
     def __init__(self, origin, end):
-        self.origin = origin
-        self.end = end
-        self.cost = 0.0
-        self.savings = 0.0
-        self.invEdge = None
-        self.efficiency = 0.0
-        
+        self.origin = origin            # origin node
+        self.end = end                  # destination node
+        self.cost = 0.0                 # Euclidean travel time
+        self.savings = 0.0              # classic savings s_ij
+        self.invEdge = None             # reverse edge (j -> i)
+        self.efficiency = 0.0           # enriched savings s'_ij
+
+
 class Route:
     def __init__(self):
-        self.cost = 0.0
-        self.edges = []
-        self.demand = 0.0
-        
+        self.cost = 0.0                 # total travel time
+        self.edges = []                 # ordered list of edges
+        self.demand = 0.0               # collected (true) reward
+
     def reverse(self):
         size = len(self.edges)
-        for i in range (size):
+        for i in range(size):
             edge = self.edges[i]
-            invEdge = edge.invEdge
+            inv_edge = edge.invEdge
             self.edges.remove(edge)
-            self.edges.insert(0, invEdge)
-            
+            self.edges.insert(0, inv_edge)
+
+
 class Solution:
     last_ID = -1
-    
+
     def __init__(self):
         Solution.last_ID += 1
         self.ID = Solution.last_ID
-        self.routes = []
-        self.cost = 0.0
-        self.demand = 0.0
-        
-            
-        
+        self.routes = []                # selected routes
+        self.cost = 0.0                 # total travel time
+        self.demand = 0.0               # total collected (true) reward

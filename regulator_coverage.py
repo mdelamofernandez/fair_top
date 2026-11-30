@@ -1,66 +1,54 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Created on Tue Apr  7 02:34:53 2026
+regulator_coverage.py — Regulator with a coverage-based service rate
+(separating utility from need).
 
-@author: marcosdelamo
+What it does
+    Same two-group Regulator-Oracle loop as regulator.py, but the fairness
+    audit uses COVERAGE instead of the reward-weighted service rate:
+
+      Reward-weighted (regulator.py):
+          S_g = sum(p_i * y_i for i in g) / sum(p_i for i in g)
+          A Rural node with p_i = 100 counts 50x more than one with p_i = 2,
+          so low-reward Rural nodes are under-weighted in both the metric
+          and the dual update.
+
+      Coverage (this script, n_i = 1 for every node):
+          C_g = nodes visited in g / nodes in g
+          Every node counts equally regardless of its reward, so the
+          regulator responds to whether the group is reached, not to how
+          much reward it contributes.
+
+    PJS still routes on the modified rewards p'_i = p_i + lambda_g (utility);
+    the audit uses coverage (need). Because the same bounty is added to
+    every node of a group, it lifts low-reward nodes proportionally more
+    (p_i = 2 -> 52 is a 26x increase; p_i = 100 -> 150 is 1.5x).
+
+    The loop runs until |C_urban - C_rural| <= epsilon or max_iter; the
+    reported iterate is the last one. With --alpha-linesearch, alpha is
+    re-selected by line search at every iteration (see
+    pjs_core.run_pjs_from_modified).
+
+Output
+    results/<mode>/regulator_coverage_results.txt
+        per-instance trajectories, a one-row-per-instance table (coverage
+        AND reward-weighted gaps) and a summary.
+
+Usage (from the repository root)
+    python3 regulator_coverage.py --alpha-linesearch   # setting used in the theses
+    python3 regulator_coverage.py                      # fixed alpha = 0.7
 """
 
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-regulator_coverage.py
----------------------
-Ethical TOP with utility/need separation.
-
-THE CORE DISTINCTION:
-  Original regulator (regulator.py):
-      Service rate = sum(p_i * y_i for i in group) / sum(p_i for i in group)
-      → A Rural node with p_i=100 counts 50x more than one with p_i=2.
-      → The regulator prioritises high-reward Rural nodes that are already
-        somewhat attractive to PJS. Low-reward Rural nodes are underweighted
-        in both the fairness metric and the dual update.
-
-  This script — coverage-based (n_i = 1 for all nodes):
-      Coverage rate = number of nodes visited / total nodes in group
-      → Every node counts equally regardless of its reward.
-      → A low-reward Rural node (p_i=2) has the same fairness weight as
-        a high-reward one (p_i=100). The regulator responds to whether
-        the group is being reached, not how much reward it contributes.
-
-  KEY: PJS routing still uses modified rewards p'_i to select routes
-  (utility). The fairness audit uses coverage (need). These are now
-  separated, which is the utility/need distinction.
-
-  BOUNTY APPLICATION:
-      p'_i = p_i + lambda_g
-  The bounty λ is added to the true reward. For a low-reward node
-  (p_i=2) with bounty λ=50, p'_i=52 — a 26x increase.
-  For a high-reward node (p_i=100) with the same bounty, p'_i=150 —
-  a 1.5x increase. The bounty disproportionately lifts low-reward
-  nodes in the efficiency ranking, which is the desired behaviour.
-
-OUTPUT:
-  Saves both coverage rates AND reward-weighted rates for every
-  instance, so the two formulations can be compared directly in the
-  thesis.
-
-Author: Marcos del Amo
-"""
-
-import os
+import argparse
 import math
-import operator
-from routing_objects import Node, Edge, Route, Solution
+import os
 
+import pjs_core
+from pjs_core import DATA_DIR, list_instances, read_instance
+from pjs_core import run_pjs_from_modified as run_pjs
 
 OUTPUT_FILE = 'regulator_coverage_results.txt'
-# --- PJS: unica implementacion, en pjs_core.py ---------------------
-# El run_pjs local se elimino: descartaba clientes infactibles en el
-# paso 1 y ordenaba el paso 4 por el premio real en vez de por p'_i.
-from pjs_core import run_pjs_from_modified as run_pjs
-from pjs_core import assert_feasible, visited_ids
-
 
 
 # ── Fairness audit ────────────────────────────────────────────
@@ -77,13 +65,13 @@ def compute_metrics(sol, customers, finish_id):
         S_g = sum(p_i * y_i for i in g) / sum(p_i for i in g)
         High-reward nodes dominate.
 
-    Returns both so the thesis can compare the two formulations.
+    Returns both so the two formulations can be compared.
     """
-    visited_ids = set()
+    visited = set()
     for route in sol.routes:
         for edge in route.edges:
             if edge.end.ID != finish_id:
-                visited_ids.add(edge.end.ID)
+                visited.add(edge.end.ID)
 
     stats = {g: {'n': 0, 'visited': 0, 'demand': 0.0, 'collected': 0.0}
              for g in ('urban', 'rural')}
@@ -92,48 +80,41 @@ def compute_metrics(sol, customers, finish_id):
         g = node.group
         stats[g]['n'] += 1
         stats[g]['demand'] += node.demand
-        if node.ID in visited_ids:
+        if node.ID in visited:
             stats[g]['visited'] += 1
             stats[g]['collected'] += node.demand
 
     # Coverage rates (n_i = 1)
-    C_urban = (stats['urban']['visited'] / stats['urban']['n']
+    c_urban = (stats['urban']['visited'] / stats['urban']['n']
                if stats['urban']['n'] > 0 else 0.0)
-    C_rural = (stats['rural']['visited'] / stats['rural']['n']
+    c_rural = (stats['rural']['visited'] / stats['rural']['n']
                if stats['rural']['n'] > 0 else 0.0)
 
     # Reward-weighted rates (original formulation)
-    S_urban = (stats['urban']['collected'] / stats['urban']['demand']
+    s_urban = (stats['urban']['collected'] / stats['urban']['demand']
                if stats['urban']['demand'] > 0 else 0.0)
-    S_rural = (stats['rural']['collected'] / stats['rural']['demand']
+    s_rural = (stats['rural']['collected'] / stats['rural']['demand']
                if stats['rural']['demand'] > 0 else 0.0)
 
-    return C_urban, C_rural, S_urban, S_rural, stats
+    return c_urban, c_rural, s_urban, s_rural, stats
 
 
 # ── Ethical TOP with coverage-based fairness ──────────────────
 
-def ethical_top_coverage(instanceName, dataFolder='top-data',
-                          epsilon=0.10, step_size=10.0,
-                          max_iter=50, out=None):
+def ethical_top_coverage(instance_name, data_folder=DATA_DIR,
+                         epsilon=0.10, step_size=10.0,
+                         max_iter=50, out=None):
 
     def p(s=''):
         print(s)
-        if out: out.write(s + '\n')
+        if out:
+            out.write(s + '\n')
 
-    fileName = f'{dataFolder}/{instanceName}.txt'
-    with open(fileName) as f:
-        i = -3; nodes = []
-        for line in f:
-            if   i == -3: pass
-            elif i == -2: fleetSize    = int(line.split(';')[1])
-            elif i == -1: routeMaxCost = float(line.split(';')[1])
-            else:
-                data = [float(x) for x in line.split(';')]
-                nodes.append(Node(i, data[0], data[1], data[2]))
-            i += 1
+    nodes, fleet_size, route_max_cost = read_instance(instance_name, data_folder)
 
-    start = nodes[0]; finish = nodes[-1]; customers = nodes[1:-1]
+    start = nodes[0]
+    finish = nodes[-1]
+    customers = nodes[1:-1]
 
     # Urban/Rural assignment by distance
     distances = [(n, math.sqrt((n.x - start.x)**2 + (n.y - start.y)**2))
@@ -146,7 +127,7 @@ def ethical_top_coverage(instanceName, dataFolder='top-data',
     n_urban = sum(1 for n in customers if n.group == 'urban')
     n_rural = sum(1 for n in customers if n.group == 'rural')
 
-    # Initialise: dual variables and modified demands
+    # Initialise dual variables and modified demands
     lambdas = {'urban': 0.0, 'rural': 0.0}
     for node in customers:
         node.modified_demand = node.demand
@@ -154,7 +135,7 @@ def ethical_top_coverage(instanceName, dataFolder='top-data',
     history = []
 
     p(f"\n{'='*65}")
-    p(f"  COVERAGE REGULATOR -- {instanceName}")
+    p(f"  COVERAGE REGULATOR -- {instance_name}")
     p(f"  eps={epsilon} | step={step_size} | "
       f"urban={n_urban} | rural={n_rural}")
     p(f"  Fairness metric: COVERAGE (n_i=1, not reward-weighted)")
@@ -165,18 +146,17 @@ def ethical_top_coverage(instanceName, dataFolder='top-data',
 
     for t in range(max_iter):
 
-        sol = run_pjs(nodes, fleetSize, routeMaxCost)
-        C_u, C_r, S_u, S_r, stats = compute_metrics(
-            sol, customers, finish.ID)
+        sol = run_pjs(nodes, fleet_size, route_max_cost)
+        c_u, c_r, s_u, s_r, stats = compute_metrics(sol, customers, finish.ID)
 
-        coverage_gap = C_u - C_r          # coverage-based gap (audited)
-        reward_gap   = S_u - S_r          # reward-weighted gap (reference)
-        true_reward  = sol.demand
+        coverage_gap = c_u - c_r          # coverage-based gap (audited)
+        reward_gap = s_u - s_r            # reward-weighted gap (reference)
+        true_reward = sol.demand
 
         entry = {
             'iter': t,
-            'C_urban': C_u, 'C_rural': C_r, 'coverage_gap': coverage_gap,
-            'S_urban': S_u, 'S_rural': S_r, 'reward_gap': reward_gap,
+            'C_urban': c_u, 'C_rural': c_r, 'coverage_gap': coverage_gap,
+            'S_urban': s_u, 'S_rural': s_r, 'reward_gap': reward_gap,
             'reward': true_reward,
             'lambda_urban': lambdas['urban'],
             'lambda_rural': lambdas['rural'],
@@ -186,37 +166,38 @@ def ethical_top_coverage(instanceName, dataFolder='top-data',
         history.append(entry)
 
         p(f"{t:>4} "
-          f"{C_u:>7.3f} {C_r:>7.3f} {coverage_gap:>7.3f} "
-          f"{S_u:>7.3f} {S_r:>7.3f} {reward_gap:>7.3f} "
+          f"{c_u:>7.3f} {c_r:>7.3f} {coverage_gap:>7.3f} "
+          f"{s_u:>7.3f} {s_r:>7.3f} {reward_gap:>7.3f} "
           f"{true_reward:>8.1f}")
 
-        # Convergence on COVERAGE gap (not reward-weighted)
+        # Convergence on the COVERAGE gap (not reward-weighted)
         if abs(coverage_gap) <= epsilon:
             p(f"\n  Converged at iteration {t} — "
               f"coverage gap within eps={epsilon}")
             break
 
         # Dual update on coverage rates
-        best_cov = max(C_u, C_r)
-        for g, cov in [('urban', C_u), ('rural', C_r)]:
+        best_cov = max(c_u, c_r)
+        for g, cov in [('urban', c_u), ('rural', c_r)]:
             shortfall = best_cov - cov
             if shortfall > epsilon:
                 lambdas[g] += step_size * shortfall
 
-        # Apply bounties to modified demands (routing signal)
-        # p'_i = p_i + lambda_g
-        # Note: same bounty for p_i=2 and p_i=100 within the same group
-        # → proportionally much larger lift for low-reward nodes
+        # Apply bounties to modified demands (routing signal):
+        #   p'_i = p_i + lambda_g
+        # The same bounty is added to p_i = 2 and p_i = 100 within a group,
+        # which gives a proportionally larger lift to low-reward nodes.
         for node in customers:
             node.modified_demand = node.demand + lambdas[node.group]
 
     else:
         p(f"\n  Max iterations ({max_iter}) reached")
 
-    init = history[0]; final = history[-1]
+    init = history[0]
+    final = history[-1]
 
     p(f"\n{'='*65}")
-    p(f"  RESULTS SUMMARY -- {instanceName}")
+    p(f"  RESULTS SUMMARY -- {instance_name}")
     p(f"{'='*65}")
     p(f"  COVERAGE-BASED (fairness metric, n_i=1):")
     p(f"    Baseline:  C_urban={init['C_urban']:.3f}  "
@@ -239,7 +220,7 @@ def ethical_top_coverage(instanceName, dataFolder='top-data',
     p(f"  Reward baseline: {init['reward']:>8.1f}")
     p(f"  Reward final:    {final['reward']:>8.1f}")
     cost = init['reward'] - final['reward']
-    pct  = 100 * cost / init['reward'] if init['reward'] > 0 else 0
+    pct = 100 * cost / init['reward'] if init['reward'] > 0 else 0
     p(f"  Reward cost:     {cost:>8.1f}  ({pct:.1f}%)")
     p(f"  Urban visited:   {final['urban_visited']}/{n_urban}")
     p(f"  Rural visited:   {final['rural_visited']}/{n_rural}")
@@ -250,153 +231,162 @@ def ethical_top_coverage(instanceName, dataFolder='top-data',
 
 # ── Run ALL instances ──────────────────────────────────────────
 
-dataFolder = 'top-data'
-allFiles = sorted([f.replace('.txt', '')
-                   for f in os.listdir(dataFolder)
-                   if f.endswith('.txt')])
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    pjs_core.add_alpha_arguments(parser)
+    pjs_core.configure_alpha(parser.parse_args())
 
-with open(OUTPUT_FILE, 'w') as out:
-    def p(s=''):
-        print(s)
-        out.write(s + '\n')
+    data_folder = DATA_DIR
+    all_files = list_instances(data_folder)
+    output_path = os.path.join(pjs_core.results_dir(), OUTPUT_FILE)
 
-    p(f"ETHICAL TOP — COVERAGE REGULATOR (n_i=1) — {len(allFiles)} instances")
-    p(f"Fairness metric: coverage (nodes visited / total nodes in group)")
-    p(f"Routing signal:  modified rewards p'_i = p_i + lambda_g  (unchanged)")
-    p(f"epsilon=0.10 | step=10.0 | max_iter=50")
-    p()
+    with open(output_path, 'w') as out:
+        def p(s=''):
+            print(s)
+            out.write(s + '\n')
 
-    hdr = (f"{'Instance':<12} "
-           f"{'C0_urb':>7} {'C0_rur':>7} {'C0_gap':>7} "
-           f"{'CF_urb':>7} {'CF_rur':>7} {'CF_gap':>7} "
-           f"{'S0_gap':>7} {'SF_gap':>7} "
-           f"{'Rew0':>7} {'RewF':>7} {'Rew%':>6} {'Status'}")
-    p(hdr)
-    p("-" * len(hdr))
-
-    all_results = []
-    for name in allFiles:
-        try:
-            h = ethical_top_coverage(
-                name, dataFolder=dataFolder,
-                epsilon=0.10, step_size=10.0,
-                max_iter=50, out=out)
-
-            if h:
-                i0, iF = h[0], h[-1]
-                cov_red  = abs(i0['coverage_gap']) - abs(iF['coverage_gap'])
-                rew_red  = abs(i0['reward_gap'])   - abs(iF['reward_gap'])
-                rew_pct  = (100 * (i0['reward'] - iF['reward']) / i0['reward']
-                            if i0['reward'] > 0 else 0)
-                converged = abs(iF['coverage_gap']) <= 0.10
-                status    = 'CONV' if converged else 'MAX'
-
-                all_results.append({
-                    'instance': name,
-                    'C0_gap': i0['coverage_gap'],
-                    'CF_gap': iF['coverage_gap'],
-                    'cov_red': cov_red,
-                    'S0_gap': i0['reward_gap'],
-                    'SF_gap': iF['reward_gap'],
-                    'rew_red': rew_red,
-                    'rew0': i0['reward'],
-                    'rewF': iF['reward'],
-                    'rew_pct': rew_pct,
-                    'converged': converged,
-                    'C0_urban': i0['C_urban'], 'C0_rural': i0['C_rural'],
-                    'CF_urban': iF['C_urban'], 'CF_rural': iF['C_rural'],
-                    'S0_urban': i0['S_urban'], 'S0_rural': i0['S_rural'],
-                    'SF_urban': iF['S_urban'], 'SF_rural': iF['S_rural'],
-                })
-
-                p(f"{name:<12} "
-                  f"{i0['C_urban']:>7.3f} {i0['C_rural']:>7.3f} "
-                  f"{i0['coverage_gap']:>7.3f} "
-                  f"{iF['C_urban']:>7.3f} {iF['C_rural']:>7.3f} "
-                  f"{iF['coverage_gap']:>7.3f} "
-                  f"{i0['reward_gap']:>7.3f} {iF['reward_gap']:>7.3f} "
-                  f"{i0['reward']:>7.1f} {iF['reward']:>7.1f} "
-                  f"{rew_pct:>5.1f}%  {status}")
-        except Exception as e:
-            p(f"{name:<12} ERROR: {e}")
-
-    # ── Summary ───────────────────────────────────────────────
-    n = len(all_results)
-    if n == 0:
-        p("No results.")
-    else:
-        conv_n  = sum(1 for r in all_results if r['converged'])
-        imp_n   = sum(1 for r in all_results if r['cov_red'] > 0.01)
-        unch_n  = sum(1 for r in all_results if abs(r['cov_red']) <= 0.01)
-        wors_n  = sum(1 for r in all_results if r['cov_red'] < -0.01)
-
+        p(f"ETHICAL TOP — COVERAGE REGULATOR (n_i=1) — {len(all_files)} instances")
+        p(f"Fairness metric: coverage (nodes visited / total nodes in group)")
+        p(f"Routing signal:  modified rewards p'_i = p_i + lambda_g  (unchanged)")
+        p(f"epsilon=0.10 | step=10.0 | max_iter=50 | alpha: {pjs_core.alpha_description()}")
         p()
-        p("=" * 70)
-        p("OVERALL SUMMARY — COVERAGE REGULATOR")
-        p("=" * 70)
-        p(f"  Instances run:                      {n}")
-        p(f"  Converged (|C_gap| <= 0.10):        {conv_n}  "
-          f"({100*conv_n/n:.1f}%)")
-        p(f"  Coverage gap improved (>0.01):       {imp_n}  "
-          f"({100*imp_n/n:.1f}%)")
-        p(f"  Coverage gap unchanged:              {unch_n}  "
-          f"({100*unch_n/n:.1f}%)")
-        p(f"  Coverage gap worsened (<-0.01):      {wors_n}  "
-          f"({100*wors_n/n:.1f}%)")
 
-        cov_reds = [r['cov_red'] for r in all_results if r['cov_red'] > 0.01]
-        if cov_reds:
-            p(f"  Mean coverage gap reduction:         "
-              f"{sum(cov_reds)/len(cov_reds):.4f}")
-            p(f"  Max coverage gap reduction:          {max(cov_reds):.4f}")
+        hdr = (f"{'Instance':<12} "
+               f"{'C0_urb':>7} {'C0_rur':>7} {'C0_gap':>7} "
+               f"{'CF_urb':>7} {'CF_rur':>7} {'CF_gap':>7} "
+               f"{'S0_gap':>7} {'SF_gap':>7} "
+               f"{'Rew0':>7} {'RewF':>7} {'Rew%':>6} {'Status'}")
+        p(hdr)
+        p("-" * len(hdr))
 
-        rew_pcts = [r['rew_pct'] for r in all_results]
-        p(f"  Mean reward cost (%):                "
-          f"{sum(rew_pcts)/len(rew_pcts):.2f}%")
+        all_results = []
+        for name in all_files:
+            try:
+                h = ethical_top_coverage(
+                    name, data_folder=data_folder,
+                    epsilon=0.10, step_size=10.0,
+                    max_iter=50, out=out)
 
-        # How does coverage regulation affect reward-weighted gap?
-        # (instances where coverage converged)
-        conv_results = [r for r in all_results if r['converged']]
-        if conv_results:
-            avg_S0 = sum(abs(r['S0_gap']) for r in conv_results) / len(conv_results)
-            avg_SF = sum(abs(r['SF_gap']) for r in conv_results) / len(conv_results)
+                if h:
+                    i0, i_f = h[0], h[-1]
+                    cov_red = abs(i0['coverage_gap']) - abs(i_f['coverage_gap'])
+                    rew_red = abs(i0['reward_gap']) - abs(i_f['reward_gap'])
+                    rew_pct = (100 * (i0['reward'] - i_f['reward']) / i0['reward']
+                               if i0['reward'] > 0 else 0)
+                    converged = abs(i_f['coverage_gap']) <= 0.10
+                    status = 'CONV' if converged else 'MAX'
+
+                    all_results.append({
+                        'instance': name,
+                        'C0_gap': i0['coverage_gap'],
+                        'CF_gap': i_f['coverage_gap'],
+                        'cov_red': cov_red,
+                        'S0_gap': i0['reward_gap'],
+                        'SF_gap': i_f['reward_gap'],
+                        'rew_red': rew_red,
+                        'rew0': i0['reward'],
+                        'rewF': i_f['reward'],
+                        'rew_pct': rew_pct,
+                        'converged': converged,
+                        'C0_urban': i0['C_urban'], 'C0_rural': i0['C_rural'],
+                        'CF_urban': i_f['C_urban'], 'CF_rural': i_f['C_rural'],
+                        'S0_urban': i0['S_urban'], 'S0_rural': i0['S_rural'],
+                        'SF_urban': i_f['S_urban'], 'SF_rural': i_f['S_rural'],
+                    })
+
+                    p(f"{name:<12} "
+                      f"{i0['C_urban']:>7.3f} {i0['C_rural']:>7.3f} "
+                      f"{i0['coverage_gap']:>7.3f} "
+                      f"{i_f['C_urban']:>7.3f} {i_f['C_rural']:>7.3f} "
+                      f"{i_f['coverage_gap']:>7.3f} "
+                      f"{i0['reward_gap']:>7.3f} {i_f['reward_gap']:>7.3f} "
+                      f"{i0['reward']:>7.1f} {i_f['reward']:>7.1f} "
+                      f"{rew_pct:>5.1f}%  {status}")
+            except Exception as e:
+                p(f"{name:<12} ERROR: {e}")
+
+        # ── Summary ───────────────────────────────────────────────
+        n = len(all_results)
+        if n == 0:
+            p("No results.")
+        else:
+            conv_n = sum(1 for r in all_results if r['converged'])
+            imp_n = sum(1 for r in all_results if r['cov_red'] > 0.01)
+            unch_n = sum(1 for r in all_results if abs(r['cov_red']) <= 0.01)
+            wors_n = sum(1 for r in all_results if r['cov_red'] < -0.01)
+
             p()
-            p(f"  CROSS-METRIC ANALYSIS")
-            p(f"  (instances where coverage gap converged, n={len(conv_results)})")
-            p(f"  Mean |reward gap| at baseline:       {avg_S0:.4f}")
-            p(f"  Mean |reward gap| at final:          {avg_SF:.4f}")
-            p(f"  Reward gap also improved:            "
-              f"{sum(1 for r in conv_results if r['rew_red'] > 0.01)} instances")
-            p(f"  Reward gap worsened:                 "
-              f"{sum(1 for r in conv_results if r['rew_red'] < -0.01)} instances")
+            p("=" * 70)
+            p("OVERALL SUMMARY — COVERAGE REGULATOR")
+            p("=" * 70)
+            p(f"  Instances run:                      {n}")
+            p(f"  Converged (|C_gap| <= 0.10):        {conv_n}  "
+              f"({100*conv_n/n:.1f}%)")
+            p(f"  Coverage gap improved (>0.01):       {imp_n}  "
+              f"({100*imp_n/n:.1f}%)")
+            p(f"  Coverage gap unchanged:              {unch_n}  "
+              f"({100*unch_n/n:.1f}%)")
+            p(f"  Coverage gap worsened (<-0.01):      {wors_n}  "
+              f"({100*wors_n/n:.1f}%)")
 
-        # Comparison with reward-weighted regulator (for thesis table)
-        p()
-        p(f"  AVERAGE BASELINE COVERAGE BY GROUP")
-        avg_C0_u = sum(r['C0_urban'] for r in all_results) / n
-        avg_C0_r = sum(r['C0_rural'] for r in all_results) / n
-        p(f"    Urban: {avg_C0_u:.4f}    Rural: {avg_C0_r:.4f}    "
-          f"Gap: {avg_C0_u-avg_C0_r:+.4f}")
+            cov_reds = [r['cov_red'] for r in all_results if r['cov_red'] > 0.01]
+            if cov_reds:
+                p(f"  Mean coverage gap reduction:         "
+                  f"{sum(cov_reds)/len(cov_reds):.4f}")
+                p(f"  Max coverage gap reduction:          {max(cov_reds):.4f}")
 
-        p(f"  AVERAGE FINAL COVERAGE BY GROUP")
-        avg_CF_u = sum(r['CF_urban'] for r in all_results) / n
-        avg_CF_r = sum(r['CF_rural'] for r in all_results) / n
-        p(f"    Urban: {avg_CF_u:.4f}    Rural: {avg_CF_r:.4f}    "
-          f"Gap: {avg_CF_u-avg_CF_r:+.4f}")
+            rew_pcts = [r['rew_pct'] for r in all_results]
+            p(f"  Mean reward cost (%):                "
+              f"{sum(rew_pcts)/len(rew_pcts):.2f}%")
 
-        p()
-        p(f"  AVERAGE BASELINE REWARD-WEIGHTED RATE BY GROUP")
-        avg_S0_u = sum(r['S0_urban'] for r in all_results) / n
-        avg_S0_r = sum(r['S0_rural'] for r in all_results) / n
-        p(f"    Urban: {avg_S0_u:.4f}    Rural: {avg_S0_r:.4f}    "
-          f"Gap: {avg_S0_u-avg_S0_r:+.4f}")
+            # How does coverage regulation affect the reward-weighted gap?
+            # (instances where coverage converged)
+            conv_results = [r for r in all_results if r['converged']]
+            if conv_results:
+                avg_s0 = sum(abs(r['S0_gap']) for r in conv_results) / len(conv_results)
+                avg_sf = sum(abs(r['SF_gap']) for r in conv_results) / len(conv_results)
+                p()
+                p(f"  CROSS-METRIC ANALYSIS")
+                p(f"  (instances where coverage gap converged, n={len(conv_results)})")
+                p(f"  Mean |reward gap| at baseline:       {avg_s0:.4f}")
+                p(f"  Mean |reward gap| at final:          {avg_sf:.4f}")
+                p(f"  Reward gap also improved:            "
+                  f"{sum(1 for r in conv_results if r['rew_red'] > 0.01)} instances")
+                p(f"  Reward gap worsened:                 "
+                  f"{sum(1 for r in conv_results if r['rew_red'] < -0.01)} instances")
 
-        p(f"  AVERAGE FINAL REWARD-WEIGHTED RATE BY GROUP")
-        avg_SF_u = sum(r['SF_urban'] for r in all_results) / n
-        avg_SF_r = sum(r['SF_rural'] for r in all_results) / n
-        p(f"    Urban: {avg_SF_u:.4f}    Rural: {avg_SF_r:.4f}    "
-          f"Gap: {avg_SF_u-avg_SF_r:+.4f}")
+            # Group averages (comparison with the reward-weighted regulator)
+            p()
+            p(f"  AVERAGE BASELINE COVERAGE BY GROUP")
+            avg_c0_u = sum(r['C0_urban'] for r in all_results) / n
+            avg_c0_r = sum(r['C0_rural'] for r in all_results) / n
+            p(f"    Urban: {avg_c0_u:.4f}    Rural: {avg_c0_r:.4f}    "
+              f"Gap: {avg_c0_u-avg_c0_r:+.4f}")
 
-        p("=" * 70)
+            p(f"  AVERAGE FINAL COVERAGE BY GROUP")
+            avg_cf_u = sum(r['CF_urban'] for r in all_results) / n
+            avg_cf_r = sum(r['CF_rural'] for r in all_results) / n
+            p(f"    Urban: {avg_cf_u:.4f}    Rural: {avg_cf_r:.4f}    "
+              f"Gap: {avg_cf_u-avg_cf_r:+.4f}")
 
-print(f"\nDone. Results saved to {OUTPUT_FILE}")
+            p()
+            p(f"  AVERAGE BASELINE REWARD-WEIGHTED RATE BY GROUP")
+            avg_s0_u = sum(r['S0_urban'] for r in all_results) / n
+            avg_s0_r = sum(r['S0_rural'] for r in all_results) / n
+            p(f"    Urban: {avg_s0_u:.4f}    Rural: {avg_s0_r:.4f}    "
+              f"Gap: {avg_s0_u-avg_s0_r:+.4f}")
+
+            p(f"  AVERAGE FINAL REWARD-WEIGHTED RATE BY GROUP")
+            avg_sf_u = sum(r['SF_urban'] for r in all_results) / n
+            avg_sf_r = sum(r['SF_rural'] for r in all_results) / n
+            p(f"    Urban: {avg_sf_u:.4f}    Rural: {avg_sf_r:.4f}    "
+              f"Gap: {avg_sf_u-avg_sf_r:+.4f}")
+
+            p("=" * 70)
+
+    print(f"\nDone. Results saved to {output_path}")
+
+
+if __name__ == '__main__':
+    main()

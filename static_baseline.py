@@ -1,35 +1,40 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-static_baseline.py — PUNTO (d): baseline alternativo para responder
-"tu regulador dinamico, mejor QUE QUE?".
+static_baseline.py — Control experiment: dynamic vs. static bounty at
+matched reward cost.
 
-Compara dos formas de repartir un mismo presupuesto de bounty:
+What it does
+    Compares two ways of spending the same bounty budget:
 
-  (A) DINAMICO   — tu Regulador-Oraculo: lambda_g sube iterativamente
-                   segun el deficit de cada grupo (lo que ya tienes).
-  (B) ESTATICO   — un unico lambda fijo, igual para el grupo peor
-                   servido, aplicado de una vez sin iterar. Es tu bucle
-                   con la realimentacion desactivada.
+      (A) DYNAMIC — the Regulator-Oracle loop: lambda_g grows iteratively
+                    with each group's shortfall.
+      (B) STATIC  — a single fixed lambda for the under-served group,
+                    applied once without iterating (the same loop with the
+                    feedback switched off).
 
-Para que la comparacion sea justa, el lambda estatico se CALIBRA para
-gastar aproximadamente el mismo reward que gasta el dinamico en esa
-instancia (mismo coste -> se compara la fairness que compra cada uno).
+    For a fair comparison the static lambda is CALIBRATED (geometric sweep)
+    to spend approximately the same reward as the dynamic loop on that
+    instance, so the two are compared on the fairness each one buys at
+    equal cost.
 
-La tesis actual no compara contra ningun baseline alternativo. Con esto
-puedes afirmar: "the dynamic dual update achieves a mean gap of X vs Y
-for a static bounty at equal reward cost", que es lo que un revisor pide.
+    This script always uses the fixed alpha of pjs_core (0.7 by default);
+    it does not implement the alpha line search.
 
-Uso:  python3 static_baseline.py
+Output
+    results/fixed_alpha/static_baseline_results.txt
 
-Requisitos: pjs_core.py, routing_objects.py, top-data/.
+Usage (from the repository root)
+    python3 static_baseline.py
 """
 
-import os
+import argparse
 import math
+import os
 import statistics
 
-from pjs_core import read_instance, run_pjs, visited_ids
+import pjs_core
+from pjs_core import DATA_DIR, list_instances, read_instance, run_pjs, visited_ids
 
 EPSILON = 0.10
 STEP_SIZE = 10.0
@@ -49,8 +54,8 @@ def assign_groups(nodes):
     return customers
 
 
-def rates(sol, customers, finishID):
-    vis = visited_ids(sol, finishID)
+def rates(sol, customers, finish_id):
+    vis = visited_ids(sol, finish_id)
     st = {g: [0.0, 0.0] for g in ('urban', 'rural')}
     for nd in customers:
         st[nd.group][0] += nd.demand
@@ -60,9 +65,9 @@ def rates(sol, customers, finishID):
                  for g in ('urban', 'rural'))
 
 
-def run_dynamic(name, dataFolder):
-    """Tu Regulador-Oraculo. Devuelve (gap_final, coste%, reward0)."""
-    nodes, M, tmax = read_instance(name, dataFolder)
+def run_dynamic(name, data_folder):
+    """Regulator-Oracle loop. Returns (best gap, cost %, baseline reward)."""
+    nodes, fleet_size, tmax = read_instance(name, data_folder)
     customers = assign_groups(nodes)
     fid = nodes[-1].ID
     lambdas = {'urban': 0.0, 'rural': 0.0}
@@ -70,69 +75,75 @@ def run_dynamic(name, dataFolder):
     r0 = None
     for t in range(MAX_ITER):
         rw = {nd.ID: nd.demand + lambdas[nd.group] for nd in customers}
-        sol = run_pjs(nodes, M, tmax, rewards=rw)
-        sg1, sg0 = rates(sol, customers, fid)
+        sol = run_pjs(nodes, fleet_size, tmax, rewards=rw)
+        s_urban, s_rural = rates(sol, customers, fid)
         if r0 is None:
             r0 = sol.demand
-        gap = sg1 - sg0
+        gap = s_urban - s_rural
         if best is None or abs(gap) < abs(best[0]):
             best = (gap, sol.demand)
         if abs(gap) <= EPSILON:
             break
-        hi = max(sg1, sg0)
-        for g, rt in (('urban', sg1), ('rural', sg0)):
+        hi = max(s_urban, s_rural)
+        for g, rt in (('urban', s_urban), ('rural', s_rural)):
             if hi - rt > EPSILON:
                 lambdas[g] += STEP_SIZE * (hi - rt)
     cost = 100 * (r0 - best[1]) / r0 if r0 > 0 else 0.0
     return best[0], cost, r0
 
 
-def run_static(name, dataFolder, target_cost, r0):
-    """Un solo lambda fijo sobre el grupo peor servido, calibrado por
-    busqueda para gastar ~target_cost. Devuelve (gap_final, coste%)."""
-    nodes, M, tmax = read_instance(name, dataFolder)
+def run_static(name, data_folder, target_cost, r0):
+    """A single fixed lambda on the under-served group, calibrated by search
+    to spend ~target_cost. Returns (final gap, cost %)."""
+    nodes, fleet_size, tmax = read_instance(name, data_folder)
     customers = assign_groups(nodes)
     fid = nodes[-1].ID
 
-    # cual es el grupo peor servido en el baseline
-    sol0 = run_pjs(nodes, M, tmax)
-    sg1, sg0 = rates(sol0, customers, fid)
-    worse = 'rural' if sg1 >= sg0 else 'urban'
+    # under-served group at baseline
+    sol0 = run_pjs(nodes, fleet_size, tmax)
+    s_urban, s_rural = rates(sol0, customers, fid)
+    worse = 'rural' if s_urban >= s_rural else 'urban'
 
-    # busca el lambda cuyo coste se acerca mas al target (barrido geometrico)
-    best_gap, best_cost, best_diff = sg1 - sg0, 0.0, 1e9
+    # find the lambda whose cost is closest to the target (geometric sweep)
+    best_gap, best_cost, best_diff = s_urban - s_rural, 0.0, 1e9
     lam = 1.0
     for _ in range(60):
         rw = {nd.ID: nd.demand + (lam if nd.group == worse else 0.0)
               for nd in customers}
-        nodes2, M2, tmax2 = read_instance(name, dataFolder)
+        nodes2, fleet_size2, tmax2 = read_instance(name, data_folder)
         c2 = assign_groups(nodes2)
-        # re-etiqueta y aplica el mismo reward dict por ID
+        # re-label and apply the same reward dict by ID
         rw2 = {nd.ID: nd.demand + (lam if nd.group == worse else 0.0)
                for nd in c2}
-        sol = run_pjs(nodes2, M2, tmax2, rewards=rw2)
+        sol = run_pjs(nodes2, fleet_size2, tmax2, rewards=rw2)
         g1, g0 = rates(sol, c2, nodes2[-1].ID)
         cost = 100 * (r0 - sol.demand) / r0 if r0 > 0 else 0.0
         if abs(cost - target_cost) < best_diff:
             best_diff = abs(cost - target_cost)
             best_gap, best_cost = g1 - g0, cost
-        lam *= 1.3          # sube geometricamente
-        if cost > target_cost + 5:   # ya nos pasamos del coste objetivo
+        lam *= 1.3          # geometric increase
+        if cost > target_cost + 5:   # already past the target cost
             break
     return best_gap, best_cost
 
 
-if __name__ == '__main__':
-    dataFolder = 'top-data'
-    allFiles = sorted(f[:-4] for f in os.listdir(dataFolder) if f.endswith('.txt'))
+def main():
+    argparse.ArgumentParser(description=__doc__,
+                            formatter_class=argparse.RawDescriptionHelpFormatter
+                            ).parse_args()
 
-    with open(OUTPUT_FILE, 'w') as out:
+    data_folder = DATA_DIR
+    all_files = list_instances(data_folder)
+    output_path = os.path.join(pjs_core.results_dir('fixed_alpha'), OUTPUT_FILE)
+
+    with open(output_path, 'w') as out:
         def p(s=''):
             print(s)
             out.write(s + '\n')
 
         p("STATIC vs DYNAMIC BOUNTY — matched reward cost")
-        p(f"eps = {EPSILON} | step = {STEP_SIZE} | max_iter = {MAX_ITER}")
+        p(f"eps = {EPSILON} | step = {STEP_SIZE} | max_iter = {MAX_ITER} | "
+          f"alpha: fixed alpha = {pjs_core.DEFAULT_ALPHA}")
         p("=" * 78)
         p(f"{'Instance':<12}{'|gap| dyn':>10}{'|gap| stat':>11}"
           f"{'cost dyn':>10}{'cost stat':>11}{'winner':>10}")
@@ -142,20 +153,23 @@ if __name__ == '__main__':
         dyn_wins = stat_wins = ties = 0
         n = 0
 
-        for name in allFiles:
-            gd, cd, r0 = run_dynamic(name, dataFolder)
+        for name in all_files:
+            gd, cd, r0 = run_dynamic(name, data_folder)
             if r0 == 0:
                 continue
             n += 1
-            gs, cs = run_static(name, dataFolder, cd, r0)
+            gs, cs = run_static(name, data_folder, cd, r0)
             dyn_gaps.append(abs(gd))
             stat_gaps.append(abs(gs))
             if abs(gd) < abs(gs) - 0.005:
-                w = "DYNAMIC"; dyn_wins += 1
+                w = "DYNAMIC"
+                dyn_wins += 1
             elif abs(gs) < abs(gd) - 0.005:
-                w = "static"; stat_wins += 1
+                w = "static"
+                stat_wins += 1
             else:
-                w = "tie"; ties += 1
+                w = "tie"
+                ties += 1
             p(f"{name:<12}{abs(gd):>10.3f}{abs(gs):>11.3f}"
               f"{cd:>9.1f}%{cs:>10.1f}%{w:>10}")
 
@@ -166,13 +180,10 @@ if __name__ == '__main__':
         p(f"  Dynamic strictly better: {dyn_wins}  ({100*dyn_wins/n:.1f}%)")
         p(f"  Static strictly better:  {stat_wins}  ({100*stat_wins/n:.1f}%)")
         p(f"  Ties:                    {ties}  ({100*ties/n:.1f}%)")
-        p()
-        p("  Para el Cap 5:")
-        p(f"    \"At matched reward cost, the dynamic dual update attains a")
-        p(f"     mean gap of {statistics.mean(dyn_gaps):.3f} versus {statistics.mean(stat_gaps):.3f} for a")
-        p(f"     single static bounty, and is strictly better on {100*dyn_wins/n:.0f}% of")
-        p(f"     instances. The iterative feedback is what buys the fairness,")
-        p(f"     not merely the reward inflation.\"")
         p("=" * 78)
 
-    print(f"\nDone. Results saved to {OUTPUT_FILE}")
+    print(f"\nDone. Results saved to {output_path}")
+
+
+if __name__ == '__main__':
+    main()

@@ -1,48 +1,47 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-cross_audit.py — ¿La paridad marginal implica paridad de subgrupo?
+cross_audit.py — Does marginal parity imply subgroup parity?
 
-Transpone al enrutamiento el experimento central de Kearns, Neel, Roth
-y Wu (2018), "An Empirical Study of Rich Subgroup Fairness for Machine
-Learning". Ellos toman los modelos entrenados por el algoritmo MARGINAL
-y los evaluan con la metrica de SUBGRUPO, sobre los mismos ejes. Su
-conclusion: "marginal fairness is not just theoretically, but also
-empirically a weaker notion, and generally will not imply subgroup
-fairness for free".
+What it does
+    Transfers to routing the central experiment of Kearns, Neel, Roth & Wu
+    (2019), "An Empirical Study of Rich Subgroup Fairness for Machine
+    Learning": take the solutions produced by the MARGINAL mechanism and
+    evaluate them with the SUBGROUP metric. Their conclusion: "marginal
+    fairness is not just theoretically, but also empirically a weaker
+    notion, and generally will not imply subgroup fairness for free".
 
-Aqui: se corre el regulador de DOS grupos (urban/rural), se toma su
-mejor iterado, y sobre ESA MISMA SOLUCION se mide el gap maximo entre
-los CUATRO subgrupos. Se compara contra el gap de cuatro subgrupos que
-consigue el regulador de cuatro. Misma metrica, dos mecanismos.
+    Here the TWO-group regulator (Urban/Rural, identical to regulator.py)
+    is run, its best iterate is taken, and on THAT SAME SOLUTION the maximum
+    gap across the FOUR subgroups (zone x income) is measured. It is then
+    compared with the four-subgroup gap reached by the four-group regulator
+    (read from regulator_subgroups_results.txt). Same metric, two
+    mechanisms, so no part of the difference is definitional.
 
-Esto es lo que la ECDF actual NO hace: alli cada regulador se mide con
-su propia metrica, y por eso hacia falta el caveat de que parte de la
-diferencia es definicional. Aqui no hace falta.
+    Groups and income are assigned exactly as in regulator_subgroups.py
+    (same 0.7 cut-off, same per-instance random stream, seed 42).
 
-USO
-    cd ~/THESIS_TEST
-    source .venv/bin/activate
-    TFG_LINESEARCH=1 python3 cross_audit.py
+Input
+    results/<mode>/regulator_subgroups_results.txt (from regulator_subgroups.py)
 
-    # Si el fichero del regulador de 4 grupos esta en otra carpeta:
-    TFG_LINESEARCH=1 python3 cross_audit.py resultados/alpha_linesearch
+Output
+    results/<mode>/cross_audit_results.txt
 
-SALIDA
-    cross_audit_results.txt
-
-TIEMPO: ~30-40 min (misma carga que regulator.py: 9 alphas + 50 iteraciones).
-NO sobrescribe ningun fichero existente.
+Usage (from the repository root)
+    python3 cross_audit.py --alpha-linesearch   # setting used in the theses
+    python3 cross_audit.py                      # fixed alpha = 0.7
 """
 
+import argparse
 import math
 import os
 import random
 import re
 import statistics
-import sys
 
-from pjs_core import read_instance, run_pjs, assert_feasible, visited_ids
-from pjs_core import LINESEARCH, pick_alpha_star
+import pjs_core
+from pjs_core import (DATA_DIR, assert_feasible, list_instances, pick_alpha_star,
+                      read_instance, run_pjs, visited_ids)
 
 OUTPUT_FILE = 'cross_audit_results.txt'
 FOURGROUP_FILE = 'regulator_subgroups_results.txt'
@@ -51,14 +50,14 @@ EPSILON = 0.10
 STEP_SIZE = 10.0
 MAX_ITER = 50
 RURAL_QUANTILE = 0.7
-SEED = 42                      # misma semilla que gerry_detec.py
+SEED = 42                      # same seed as regulator_subgroups.py
 
 SUBGROUPS = ['urban_nonpoor', 'urban_poor', 'rural_nonpoor', 'rural_poor']
 
 
-# ── Asignacion de grupos y subgrupos ──────────────────────────────
-# Replica exactamente la de gerry_detec.py: mismo corte al 0.7, mismo
-# stream por instancia, mismas probabilidades condicionales.
+# ── Group and subgroup assignment ─────────────────────────────
+# Replicates regulator_subgroups.py exactly: same 0.7 cut-off, same
+# per-instance stream, same conditional probabilities.
 
 def assign_groups_and_subgroups(nodes, seed=SEED):
     start = nodes[0]
@@ -75,8 +74,8 @@ def assign_groups_and_subgroups(nodes, seed=SEED):
     return customers
 
 
-def two_group_rates(sol, customers, finishID):
-    vis = visited_ids(sol, finishID)
+def two_group_rates(sol, customers, finish_id):
+    vis = visited_ids(sol, finish_id)
     st = {g: [0.0, 0.0] for g in ('urban', 'rural')}
     for n in customers:
         st[n.group][0] += n.demand
@@ -86,9 +85,9 @@ def two_group_rates(sol, customers, finishID):
                  for g in ('urban', 'rural'))
 
 
-def four_group_rates(sol, customers, finishID):
-    """Tasas de los cuatro subgrupos sobre una solucion YA construida."""
-    vis = visited_ids(sol, finishID)
+def four_group_rates(sol, customers, finish_id):
+    """Rates of the four subgroups on an ALREADY built solution."""
+    vis = visited_ids(sol, finish_id)
     st = {sg: [0.0, 0.0] for sg in SUBGROUPS}
     for n in customers:
         st[n.subgroup][0] += n.demand
@@ -102,23 +101,23 @@ def four_group_rates(sol, customers, finishID):
     return rates, max_gap
 
 
-def run_two_group(instanceName, dataFolder='top-data'):
-    """Bucle de dos grupos, identico a regulator.py, guardando soluciones."""
-    nodes, fleetSize, routeMaxCost = read_instance(instanceName, dataFolder)
+def run_two_group(instance_name, data_folder=DATA_DIR):
+    """Two-group loop, identical to regulator.py, keeping the solutions."""
+    nodes, fleet_size, route_max_cost = read_instance(instance_name, data_folder)
     customers = assign_groups_and_subgroups(nodes)
-    finishID = nodes[-1].ID
+    finish_id = nodes[-1].ID
 
-    alpha_star = pick_alpha_star(instanceName, dataFolder) if LINESEARCH else None
+    alpha_star = pick_alpha_star(instance_name, data_folder) if pjs_core.LINESEARCH else None
     lambdas = {'urban': 0.0, 'rural': 0.0}
     history = []
 
     for t in range(MAX_ITER):
         rewards = {n.ID: n.demand + lambdas[n.group] for n in customers}
-        sol = run_pjs(nodes, fleetSize, routeMaxCost,
+        sol = run_pjs(nodes, fleet_size, route_max_cost,
                       alpha=alpha_star, rewards=rewards)
-        assert_feasible(sol, routeMaxCost, tag=f'{instanceName} t={t}')
+        assert_feasible(sol, route_max_cost, tag=f'{instance_name} t={t}')
 
-        su, sr = two_group_rates(sol, customers, finishID)
+        su, sr = two_group_rates(sol, customers, finish_id)
         history.append({'iter': t, 'gap': su - sr, 'reward': sol.demand,
                         'sol': sol})
 
@@ -131,19 +130,19 @@ def run_two_group(instanceName, dataFolder='top-data'):
                 lambdas[g] += STEP_SIZE * shortfall
 
     best_it = min(history, key=lambda h: (abs(h['gap']), -h['reward']))
-    _rates, max_sub = four_group_rates(best_it['sol'], customers, finishID)
+    _rates, max_sub = four_group_rates(best_it['sol'], customers, finish_id)
     return {
         'gap0_two': history[0]['gap'],
         'gapB_two': best_it['gap'],
         'reward0': history[0]['reward'],
         'rewardB': best_it['reward'],
         'max_sub_under_two': max_sub,
-        'sub0': four_group_rates(history[0]['sol'], customers, finishID)[1],
+        'sub0': four_group_rates(history[0]['sol'], customers, finish_id)[1],
     }
 
 
 def read_fourgroup(path):
-    """Lee GapF del regulador de cuatro grupos, para comparar."""
+    """Read GapF of the four-group regulator, for comparison."""
     if not os.path.exists(path):
         return {}
     hdr, out = None, {}
@@ -161,34 +160,45 @@ def read_fourgroup(path):
 
 
 def main():
-    folder = sys.argv[1] if len(sys.argv) > 1 else '.'
-    four = read_fourgroup(os.path.join(folder, FOURGROUP_FILE))
-    print(f"Regulador de 4 grupos leido: {len(four)} instancias")
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    pjs_core.add_alpha_arguments(parser)
+    parser.add_argument('--subgroups-file', default=None,
+                        help='four-group results file to compare against '
+                             f'(default: results/<mode>/{FOURGROUP_FILE})')
+    args = parser.parse_args()
+    pjs_core.configure_alpha(args)
 
-    files = sorted(f for f in os.listdir('top-data') if f.startswith('p'))
+    out_dir = pjs_core.results_dir()
+    four_path = args.subgroups_file or os.path.join(out_dir, FOURGROUP_FILE)
+    four = read_fourgroup(four_path)
+    print(f"Four-group regulator read from {four_path}: {len(four)} instances")
+    if not four:
+        print("  (not found: run regulator_subgroups.py first; the SubB|4 column will be nan)")
+
     rows = []
+    output_path = os.path.join(out_dir, OUTPUT_FILE)
 
-    with open(OUTPUT_FILE, 'w') as out:
+    with open(output_path, 'w') as out:
         def p(s=''):
             print(s)
             out.write(s + '\n')
 
         p("CROSS-AUDIT — does marginal parity imply subgroup parity?")
         p(f"eps={EPSILON} | step={STEP_SIZE} | max_iter={MAX_ITER} | seed={SEED}")
-        p(f"alpha: {'per-instance line search' if LINESEARCH else 'default 0.7'}")
+        p(f"alpha: {pjs_core.alpha_description()}")
         p('')
         p(f"{'Instance':<12}{'Gap0_2':>9}{'GapB_2':>9}"
           f"{'Sub0':>9}{'SubB|2':>9}{'SubB|4':>9}{'Rew0':>9}{'RewB':>9}")
         p('-' * 78)
 
-        for fn in files:
-            name = fn.replace('.txt', '')
+        for name in list_instances(DATA_DIR):
             try:
                 r = run_two_group(name)
             except Exception as e:
                 print(f"  [skip] {name}: {e}")
                 continue
-            if r['reward0'] <= 0:          # degenerada
+            if r['reward0'] <= 0:          # degenerate instance
                 continue
             s4 = four.get(name)
             rows.append((name, r, s4))
@@ -197,7 +207,7 @@ def main():
               f"{(s4 if s4 is not None else float('nan')):>9.3f}"
               f"{r['reward0']:>9.1f}{r['rewardB']:>9.1f}")
 
-        # ── Resumen ────────────────────────────────────────────
+        # ── Summary ────────────────────────────────────────────
         n = len(rows)
         sub_two = [r['max_sub_under_two'] for _, r, _ in rows]
         sub_bas = [r['sub0'] for _, r, _ in rows]
@@ -234,7 +244,7 @@ def main():
           f"{sum(1 for _, r, _ in rows if abs(r['gapB_two']) <= EPSILON)}/{n}")
         p('=' * 78)
 
-    print(f"\nGuardado: {OUTPUT_FILE}")
+    print(f"\nSaved: {output_path}")
 
 
 if __name__ == '__main__':
