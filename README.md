@@ -11,6 +11,16 @@ Author: **Marcos del Amo Fernández** · Supervisor: **Ángel A. Juan** (UPV)
 
 ---
 
+## Contributions
+
+This work bridges **operations research** and **algorithmic fairness**. The fairness literature studies classifiers rather than routes, and the routing literature optimises aggregate efficiency with no vocabulary for how service is distributed. This project brings the two together:
+
+1. **A fairness metric for routing.** *Service Rate Parity*, a routing analogue of demographic parity, plus a coverage-based variant that separates the fairness metric from the routing reward.
+2. **A fair formulation.** The metric is embedded into the Team Orienteering Problem as an explicit, tolerance-bounded ILP constraint (the *Ethical TOP*).
+3. **A correction mechanism that leaves the solver untouched.** A Regulator–Oracle loop adapted from the reductions approach of fair machine learning (Agarwal et al., 2018). The routing heuristic stays a black box; only its incentives change. It is validated against a static-bounty control at matched cost.
+4. **A full empirical study.** All 387 Chao–Golden–Wasil instances are evaluated, with synthetic demographic augmentation, a four-way intersectional audit, Pareto frontiers and a sensitivity analysis. Every solution is checked for feasibility, and the solver is validated against 80 published optima.
+5. **A managerial reading.** Fairness becomes a KPI with a marginal price in euros, plus a diagnostic procedure that separates gaps a manager can close with incentives from gaps that require more capacity.
+
 ## The problem
 
 In the Team Orienteering Problem, a fleet of $M$ vehicles with a time budget $T_{\max}$ cannot visit every customer. It must choose **whom to serve** in order to maximise the total collected reward.
